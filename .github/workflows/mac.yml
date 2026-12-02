@@ -1,0 +1,75 @@
+# GENZ - Mac builds, free: this workflow lives in the PUBLIC repo "genz-builds".
+# Public repos get GitHub's Mac computers for free. The product sources inside are encrypted
+# (genz-src.tar.gz.enc); only this workflow can open them, with the GENZ_KEY secret.
+# Each upload replaces the previous one (one commit only), so the repo never grows.
+# Results: the finished run > "Artifacts" (kept 1 day, then deleted by GitHub).
+name: GENZ Mac builds
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      products:
+        description: 'Products (JSON list)'
+        default: '["vocal","choir","master","inst","maestro","live","stems"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: genz-mac
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.product }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        product: ${{ fromJSON(inputs.products || '["vocal","choir","master","inst","maestro","live","stems"]') }}
+    env:
+      JUCE_DIR: ${{ github.workspace }}/../juce-8.0.15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Open the sources
+        env:
+          GENZ_KEY: ${{ secrets.GENZ_KEY }}
+        run: |
+          test -n "$GENZ_KEY" || { echo "::error::Add the GENZ_KEY secret (Settings > Secrets and variables > Actions)"; exit 1; }
+          OSSL="$(brew --prefix openssl@3)/bin/openssl"
+          cat genz-src.tar.gz.enc.part* > genz-src.tar.gz.enc && rm -f genz-src.tar.gz.enc.part*   # stored in 90 MB parts (GitHub limit 100 MB per file)
+          "$OSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:GENZ_KEY -in genz-src.tar.gz.enc | tar -xzf -
+          rm -f genz-src.tar.gz.enc
+
+      - name: JUCE 8.0.15 (cached)
+        id: juce
+        if: matrix.product != 'stems'
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../juce-8.0.15
+          key: juce-8.0.15
+
+      - name: Download JUCE
+        if: matrix.product != 'stems' && steps.juce.outputs.cache-hit != 'true'
+        run: git clone --depth 1 --branch 8.0.15 https://github.com/juce-framework/JUCE.git "$JUCE_DIR"
+
+      - name: Build, validate and package
+        run: |
+          if [ "${{ matrix.product }}" = "stems" ]; then
+            bash genz-stems/packaging/mac/build_stems_mac.sh
+            mkdir -p dist && cp genz-stems/build/*.dmg dist/
+          else
+            bash Mac/build_mac.sh ${{ matrix.product }}
+          fi
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.product == 'stems' && 'GENZ-Stems-mac' || format('GENZ-{0}-macOS', matrix.product) }}
+          path: dist/*
+          retention-days: 1
